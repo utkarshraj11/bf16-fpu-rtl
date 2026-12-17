@@ -1,173 +1,107 @@
-# CS220 Team 5 — BF16 Floating-Point Unit
+# BF16 Floating-Point Unit: RTL, Synthesis, and ML Inference Evaluation
 
-## Project Overview
+A native **bfloat16 (BF16) floating-point unit** in Verilog, built as a drop-in replacement for the OpenCores IEEE-754 single-precision FPU. We designed it, verified it bit-exact against an exact reference model, synthesized it with Synopsys Design Compiler (SAED32), measured power with PrimeTime PX, and used the RTL to run MNIST MLP inference.
 
-**Baseline:** the OpenCores single-precision FPU by Rudolf Usselmann (`verilog/fpu.v` and submodules). It has a 4-stage pipeline (one operation per cycle, result four cycles later) with add, sub, mul, div, i2f and f2i, and all four IEEE rounding modes.
+UC Riverside CS220 (Fall 2026), Team 5: Deepthi Dayanand, Utkarsh Raj, Scott Peterson.
 
-**Optimization:** a native bfloat16 FPU (`verilog/fpu_bf16_wrapper.v`, `bf16_addsub_native.v`, `bf16_mul_native.v`, `bf16_div_native.v`). It keeps the same interface style and 4-cycle latency, has an 8-bit significand datapath, and does not instantiate the FP32 core.
+## Results
 
-## Team Members
+Same library, corner and constraints for both designs: SAED32 RVT, SS corner (0.7 V, 125 °C), Synopsys Design Compiler.
 
-- Deepthi Dayanand
-- Utkarsh Raj
-- Scott Peterson
+| | FP32 baseline (OpenCores) | **Native BF16 (final)** | Change |
+|---|---:|---:|---:|
+| Clock period at zero slack | 36.00 ns | **7.25 ns** | 4.97× faster clock |
+| Max frequency | 27.8 MHz | **137.9 MHz** | |
+| Cell area | 113,166 µm² | **17,036 µm²** | −84.9% |
+| Leaf cells | 48,897 | 6,123 | −87.5% |
+| Logic levels on critical path | 201 | 33 | −83.6% |
+| Power, DC estimate | 1,630 µW | 595 µW | −63.5% |
+| Power, PrimeTime PX (gate-level VCD) | 6.51 mW | 0.762 mW | see note |
+| MNIST MLP accuracy (200-image RTL run) | 98.0% | **98.0%** | no loss |
 
-## Baseline RTL changes
+Both designs keep the same interface, a 4-cycle latency and one operation per cycle. Note: each PrimeTime number uses that design's own gate-level simulation workload (FP32: 4,000-vector regression; BF16: 5,696-vector streaming test), so the two figures are not the same workload.
 
-The FP32 baseline RTL is the original OpenCores code. The only edit wraps two simulation-only debug `$display` blocks (`verilog/fpu.v`, `verilog/post_norm.v`) in `` `ifdef FPU_LEGACY_TEST_DEBUG ``, so they stay silent by default. No functional logic was changed.
+### Getting from the midterm BF16 design to the final one
+
+The midterm native BF16 FPU closed timing at 8.5 ns. Three optimizations moved the work evenly across the pipeline stages. All of them are bit-exact against the earlier design.
+
+| BF16 FPU | fmax | Cell area | Power (PrimeTime) | Energy/op |
+|---|---:|---:|---:|---:|
+| Midterm | 8.5 ns / 117.6 MHz | 13,279 | 0.541 mW | 4.60 pJ |
+| + two-digit pipelined divider | 7.75 ns / 129.0 MHz | 16,004 | 0.672 mW | 5.21 pJ |
+| + pipelined multiplier, add/sub split (**final**) | **7.25 ns / 137.9 MHz (+17.2%)** | 17,036 | 0.762 mW | 5.52 pJ |
+
+In the final design, the path through the divider's first stage limits the clock (6.88 ns). The multiplier (6.23 ns) and the adder/subtractor (5.48 ns) have slack left (`synthesis/bf16_final_p7.25/timing_per_unit.log`).
+
+## Design
+
+- **Baseline**: the OpenCores single-precision FPU by Rudolf Usselmann (`verilog/fpu.v` and submodules). It has a 4-stage pipeline with add, sub, mul, div, i2f and f2i, and all four IEEE rounding modes. The only change is that two simulation-only `$display` blocks are now behind `` `ifdef FPU_LEGACY_TEST_DEBUG ``.
+- **Native BF16 FPU** (`verilog/fpu_bf16_wrapper.v`): an 8-bit-significand datapath that does not instantiate the FP32 core.
+  - `bf16_addsub_native.v`: normalization and rounding moved into separate pipeline stages.
+  - `bf16_mul_native.v`: multiplication split across three stages. Stage 1 does special cases, the 8×8 multiply and the exponent sum. Stage 2 does leading-one detection, alignment, and guard/sticky bits. Stage 3 does rounding, overflow/underflow and packing.
+  - `bf16_div_native.v`: two-digit long division. Each 8-bit quotient digit is computed in its own pipeline stage, and rounding happens in the last stage. Older variants (single-stage, restoring) stay available behind `` `define ``s.
+
+## Verification
+
+- **Exact reference models**: rational-arithmetic IEEE-754 binary32 and BF16 oracles in Python (`test_vectors/fp32_golden_model.py`, `test_vectors/bf16_reference.py`).
+- **FP32 baseline**: 28 directed and random-constrained cases plus a 4,000-case regression that covers subnormals, overflow and underflow. All pass in RTL and in SDF back-annotated gate-level simulation.
+- **BF16**: 12 testbenches, including a 5,696-vector streaming golden test. Equivalence checks for the multiplier and divider (1,868,352 vectors each) show every pipelined variant is bit-exact with the original. The final design passes gate-level simulation at 7.25 ns. VCS logs are in `synthesis/final_verification/`.
+
+## ML inference on the RTL
+
+[`notebooks/CS220_Final_Project.ipynb`](notebooks/CS220_Final_Project.ipynb) (Colab) trains a 784-64-10 MLP on MNIST in PyTorch (96.6% test accuracy). It then runs inference through the **Verilog FPUs** (compiled with Verilator) in three configurations:
+
+| Configuration | Multiply | Accumulate | Accuracy (200 images) | Agreement with FP32 | Logit MAE vs FP32 |
+|---|---|---|---:|---:|---:|
+| FP32 RTL | FP32 | FP32 | 98.0% | n/a | n/a |
+| Mixed precision RTL | BF16 | FP32 | 98.0% | 100% | 0.0093 |
+| Native BF16 RTL | BF16 | BF16 | 98.0% | 100% | 0.0555 |
+
+All 2,000 output logits from each RTL configuration match a software model of the same precision, rounding and accumulation order exactly. BF16 adds small numerical error to the logits but did not change a single prediction.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `verilog/` | FP32 baseline RTL and native BF16 RTL |
-| `test_bench/test_fp32_baseline.v` | FP32 baseline testbench: streams vectors one per cycle and checks `out`, `inf`, `qnan`, `zero` and `div_by_zero`. Used for both RTL and netlist simulation |
-| `test_vectors/fp32_golden_model.py` | Exact (rational-arithmetic) IEEE-754 binary32 reference model and vector generator |
-| `test_vectors/fp32_baseline_vectors.hex` | 12 directed corner cases plus 16 random-constrained cases (every op × rounding mode) |
-| `test_vectors/fp32_regression.hex` | 4,000-case regression: 2,000 constrained random plus 2,000 full-range cases (subnormals, overflow, underflow) |
-| `test_bench/test_bf16_*.v`, `test_vectors/bf16_*.py` | BF16 testbenches, exact BF16 oracle and algorithm models |
-| `synthesis/compile_sweep.tcl` | Design Compiler script; `DESIGN=fp32\|bf16`, `PERIOD=<ns>` |
-| `synthesis/compile_bf16_*.tcl`, `synthesis/*_reports/` | Earlier BF16 synthesis runs at 2 ns |
-| `power/ptpx.tcl` | PrimeTime PX averaged power from the netlist-simulation VCD |
-| `scripts/` | One-command wrappers for each step below |
+| `test_bench/` | FP32 and BF16 testbenches (RTL and gate-level) |
+| `test_vectors/` | Exact reference models, vector generators, vector files |
+| `synthesis/` | DC scripts and reports for every run (final design: `bf16_final_p7.25/`) |
+| `power/ptpx.tcl` | PrimeTime PX averaged power from the gate-level VCD |
+| `scripts/` | One-command wrappers for simulation, synthesis, gate-level sim and power |
+| `notebooks/` | MNIST MLP inference on the RTL (Colab) |
 
 ## Reproducing the results
 
-All synthesis uses SAED32 RVT at the SS corner (0.7 V, 125 °C), with 0.1 ns input and output delay and 0.2 ns clock uncertainty. Only the clock period differs between runs. Run every command from the repository root.
+Run all commands from the repository root. Synthesis uses 0.1 ns input and output delay and 0.2 ns clock uncertainty. Only the clock period differs between runs. fmax is the shortest period with non-negative setup slack.
 
-### 1. RTL simulation (FP32 baseline)
 ```bash
-bash scripts/rtl_sim.sh              # 28 corner + random-constrained cases
-bash scripts/rtl_sim.sh regression   # + 4,000-case regression
-```
-This uses VCS when available and falls back to Icarus Verilog. Expected output: `28 / 28` and `4000 / 4000` checks passed.
+# RTL simulation, FP32 baseline (VCS, falls back to Icarus Verilog)
+bash scripts/rtl_sim.sh                 # 28 / 28
+bash scripts/rtl_sim.sh regression      # + 4,000 / 4,000
 
-### 2. Synthesis at a clock period that meets timing
-```bash
-DESIGN=fp32 bash scripts/syn.sh 40 36 32   # runs in parallel with nohup
-DESIGN=bf16 bash scripts/syn.sh 10 9 8
-```
-Outputs go to `synthesis/<design>_p<period>/`: QoR, area, setup and hold timing, violators, DC power, netlist, SDC and SDF. The reported fmax is the shortest period with non-negative slack (course guideline: tighten the clock until slack is near zero, without a large jump in area).
+# BF16 suites
+bash run_bf16.sh golden                 # exact-oracle vectors through the BF16 FPU
+bash run_bf16.sh accuracy               # BF16 vs FP32 error statistics
+iverilog -g2012 -o eq.vvp  verilog/bf16_div_native.v test_bench/test_bf16_div_equiv.v && vvp eq.vvp
+iverilog -g2012 -o meq.vvp verilog/bf16_mul_native.v test_bench/test_bf16_mul_equiv.v && vvp meq.vvp
 
-### 3. Gate-level netlist simulation
-```bash
-DESIGN=fp32 PERIOD=40 bash scripts/netlist_sim.sh    # SDF back-annotated
-DESIGN=fp32 PERIOD=40 MODE=zero bash scripts/netlist_sim.sh   # zero-delay functional check
-```
-This runs the same vectors as RTL simulation on the synthesized netlist and writes `sim/<design>_p<period>/netlist.vcd` for power analysis. If the SAED32 cell models live somewhere else, set `SAED32_V=<path to .v>`.
-
-### 4. PrimeTime power
-```bash
-DESIGN=fp32 PERIOD=40 bash scripts/ptpx.sh
-```
-Reports go to `synthesis/<design>_p<period>/ptpx/`.
-
-### 5. Collect numbers
-```bash
+# Synthesis -> gate-level simulation -> PrimeTime power
+DESIGN=fp32 bash scripts/syn.sh 40 36 32
+DESIGN=bf16 TAG=_final bash scripts/syn.sh 7.25
+DESIGN=bf16 TAG=_final PERIOD=7.25 bash scripts/netlist_sim.sh   # MODE=zero for zero-delay
+DESIGN=bf16 TAG=_final PERIOD=7.25 bash scripts/ptpx.sh
 bash scripts/summary.sh
 ```
 
-### BF16 suites
-```bash
-bash run_bf16.sh golden      # exact-oracle vectors through the BF16 FPU
-bash run_bf16.sh accuracy    # BF16 vs FP32 error statistics
-```
+Earlier BF16 variants use `DEFINES=BF16_DIV_SINGLE_STAGE`, `BF16_DIV_RESTORING`, `BF16_MUL_SINGLE_STAGE`, or the divider digit sizes `BF16_DIV_D1` / `BF16_DIV_D2`. If the SAED32 cell models are somewhere else, set `SAED32_V=<path>`.
 
-## Final project: optimization 1, pipelined BF16 divider
+## What did not work
 
-The midterm BF16 divider computed its whole result between clock edges 1 and 2
-(`numerator / norm_b` and `numerator % norm_b`), while pipeline stages 3 and 4
-only re-registered it. `verilog/bf16_div_native.v` now holds three bit-exact
-variants of `bf16_div_pipeline`, all with 4-cycle latency and 1 op/cycle:
+These results stay in `synthesis/` as evidence:
 
-| Variant | Select with | How the 16-bit quotient is computed |
-|---|---|---|
-| Original (midterm) | `+define+BF16_DIV_SINGLE_STAGE` | one 24/8 divide in edge 1 -> 2; stages 3-4 only delay |
-| Restoring | `+define+BF16_DIV_RESTORING` | explicit restoring divider, 6/6/4 bits over the three windows |
-| **Two-digit (default)** | (none) | two 8-bit long-division digits with small 16/8 divides in edges 1 -> 2 and 2 -> 3, rounding in edge 3 -> 4 |
-
-The restoring variant is ~30% smaller but its serial 9-bit subtract chain made
-the first window slower than DC's DesignWare divider (fails 8.5 ns by 0.22 ns),
-so the default keeps DesignWare dividers and only splits the work.
-
-Verification (all variants bit-exact against the original):
-```bash
-iverilog -g2012 -o eq.vvp verilog/bf16_div_native.v test_bench/test_bf16_div_equiv.v && vvp eq.vvp   # 1,868,352 vectors
-# (VCS) vcs -full64 -sverilog -top test_bf16_div_equiv verilog/bf16_div_native.v test_bench/test_bf16_div_equiv.v -o simv_eq && ./simv_eq
-```
-All ten existing `test_bench/test_bf16_*.v` benches also pass unchanged.
-
-Measured results (SAED32 RVT, SS 0.7 V 125 C, same constraints; fmax = fastest
-period with setup slack >= 0; power from PrimeTime PX with the gate-level VCD of
-the 5,696-vector streaming golden test):
-
-| BF16 FPU | Original (midterm) | Two-digit divider (default) | Restoring divider |
-|---|---|---|---|
-| fmax | 8.5 ns / 117.6 MHz | **7.75 ns / 129.0 MHz** (+9.7%) | fails 8.5 ns by 0.22 ns |
-| Cell area | 13,279 | 16,004 (+20.5%) | 9,320 @ 8.5 ns (-30%) |
-| Power (PrimeTime) | 0.541 mW | 0.672 mW (+24%) | DC estimate 338 vs 405 uW (-17%) |
-| Energy / op | 4.60 pJ | 5.21 pJ (+13%) | - |
-| Gate-level sim | pass | pass @ 7.75 ns | - |
-
-`timing_per_unit.log` shows why the gain is capped: with the two-digit divider,
-the divider (first digit, ~7.1-7.3 ns) and the single-stage multiplier
-(~7.1-7.4 ns) are tied at every clock target, with add/sub ~0.7-0.9 ns behind.
-The multiplier needs the same split before fmax can improve further.
-
-Synthesis and power (same library, corner and constraints as the midterm runs;
-`TAG` keeps results in separate folders; BF16 runs also write
-`timing_per_unit.log` with the worst path into each unit):
-```bash
-DESIGN=bf16 TAG=_div2 bash scripts/syn.sh 8.5 7 6 5                                # default variant
-DESIGN=bf16 TAG=_divpipe DEFINES=BF16_DIV_RESTORING bash scripts/syn.sh 8.5         # restoring variant
-DESIGN=bf16 TAG=_divsingle DEFINES=BF16_DIV_SINGLE_STAGE bash scripts/syn.sh 8.5    # original
-DESIGN=bf16 TAG=_div2 PERIOD=<fmax> bash scripts/netlist_sim.sh
-DESIGN=bf16 TAG=_div2 PERIOD=<fmax> bash scripts/ptpx.sh
-```
-
-## Final project: optimization 2, pipelined BF16 multiplier
-
-With the divider pipelined, `timing_per_unit.log` showed the multiplier tied as
-the critical path: it also did its whole 8 x 8 multiply, normalization and
-rounding between edges 1 and 2. `verilog/bf16_mul_native.v` now spreads it out:
-
-| Edge 1 -> 2 | Edge 2 -> 3 | Edge 3 -> 4 |
-|---|---|---|
-| special cases, 8 x 8 multiply, exponent sum | leading-one detect, alignment shift, guard/sticky | rounding, overflow/underflow, packing |
-
-Same ports, 4-cycle latency, 1 op/cycle; the original is kept behind
-`` `define BF16_MUL_SINGLE_STAGE ``. The divider's digit sizes are now also
-configurable (`BF16_DIV_D1` / `BF16_DIV_D2`, remaining `16 - D1 - D2` bits in
-the third window; default 8 / 8 / 0). Every split is bit-exact.
-
-Verification:
-```bash
-iverilog -g2012 -o meq.vvp verilog/bf16_mul_native.v test_bench/test_bf16_mul_equiv.v && vvp meq.vvp   # 1,868,352 vectors
-```
-Multiplier and divider equivalence pass (1,868,352 vectors each, also in VCS),
-all ten BF16 testbenches pass, and gate-level simulation passes at 7.25 ns.
-
-Measured results (SAED32 RVT, SS 0.7 V 125 C, same constraints; power from
-PrimeTime PX with the gate-level VCD of the 5,696-vector streaming test):
-
-| BF16 FPU | Original (midterm) | + pipelined divider | **+ pipelined multiplier** |
-|---|---|---|---|
-| fmax | 8.5 ns / 117.6 MHz | 7.75 ns / 129.0 MHz | **7.25 ns / 137.9 MHz (+17.2%)** |
-| Cell area | 13,279 | 16,004 | 16,961 (+27.7%) |
-| Power (PrimeTime) | 0.541 mW | 0.672 mW | 0.763 mW (+41%) |
-| Energy / op | 4.60 pJ | 5.21 pJ | 5.53 pJ (+20%) |
-| Limiting path | divider (single stage) | divider = multiplier | divider stage 1 (6.86 ns); add/sub 6.42, multiplier 6.22 |
-
-What did not work (kept as evidence in `synthesis/`):
-
-| Experiment | Folder | Result |
-|---|---|---|
-| Three-digit divider splits 5/7/4 and 4/6/6 | `bf16_mp575_*`, `bf16_mp466_*` | slower (8.4-9.1 ns) and ~40% larger: each DesignWare divide is sized by its 16-bit dividend, so smaller digits do not get cheaper |
-| 8/8 split with an empty third digit synthesized | `bf16_mp88_*` | met 7.25 ns but +5,535 area: DC cannot prove `r2 < b` and built a useless third divider; now generated away |
-
-Synthesis commands:
-```bash
-DESIGN=bf16 TAG=_mpfix bash scripts/syn.sh 7.25 7 6.75
-DESIGN=bf16 TAG=_mpfix PERIOD=7.25 bash scripts/netlist_sim.sh
-DESIGN=bf16 TAG=_mpfix PERIOD=7.25 bash scripts/ptpx.sh
-```
+| Experiment | Result |
+|---|---|
+| Restoring divider (6/6/4 bits per stage) | 30% smaller, but its serial 9-bit subtract chain missed 8.5 ns by 0.22 ns |
+| Three-digit divider splits 5/7/4 and 4/6/6 (`bf16_mp575_*`, `bf16_mp466_*`) | Slower (8.4 to 9.1 ns) and about 40% larger. Each DesignWare divider is sized by its 16-bit dividend, so a smaller digit does not make it cheaper |
+| 8/8 split with an empty third digit synthesized (`bf16_mp88_*`) | Met 7.25 ns but added 5,535 µm². DC cannot prove `r2 < b` and built an unused third divider, which is now removed when the design is generated |
